@@ -1,7 +1,7 @@
 from micropython import const
 from typing import TYPE_CHECKING
 
-from trezor import workflow
+from trezor import utils, workflow
 from trezor.crypto.hashlib import sha256
 from trezor.enums import InputScriptType, OutputScriptType
 from trezor.utils import HashWriter, empty_bytearray, ensure
@@ -33,6 +33,9 @@ if TYPE_CHECKING:
     from . import approvers
     from .sig_hasher import SigHasher
     from .tx_info import TxInfo
+
+    if utils.USE_MINISCRIPT:
+        from ..miniscript import RegisteredPolicy
 
 
 # the number of bytes to preallocate for serialized transaction chunks
@@ -106,6 +109,7 @@ class Bitcoin:
         keychain: Keychain,
         coin: CoinInfo,
         approver: approvers.Approver | None,
+        registered_policies: Sequence[RegisteredPolicy] = (),
     ) -> None:
         from trezor.messages import (
             TxRequest,
@@ -124,7 +128,7 @@ class Bitcoin:
         if approver is not None:
             self.approver = approver
         else:
-            self.approver = approvers.BasicApprover(tx, coin)
+            self.approver = approvers.BasicApprover(tx, coin, registered_policies)
 
         # set of indices of inputs which are segwit
         self.segwit: set[int] = set()
@@ -163,6 +167,9 @@ class Bitcoin:
 
         # The index of the payment request being processed.
         self.payment_req_index: int | None = None
+
+        if utils.USE_MINISCRIPT:
+            self.registered_policies = registered_policies
 
     def create_hash_writer(self) -> HashWriter:
         return HashWriter(sha256())
@@ -648,6 +655,7 @@ class Bitcoin:
             self.tx_info.tx,
             self.coin,
             self.get_hash_type(txi),
+            self.registered_policies if utils.USE_MINISCRIPT else (),
         )
 
         signature = ecdsa_sign(node, hash143_digest)
@@ -953,10 +961,19 @@ class Bitcoin:
             assert txi.script_pubkey is not None  # checked in _sanitize_tx_input
             return txi.script_pubkey
 
-        if node is None:
-            node = self.keychain.derive(txi.address_n)
+        if utils.USE_MINISCRIPT and (redeem := txi.miniscript) is not None:
+            policy = self.registered_policies[redeem.policy_index]
+            if txi.address_n not in policy.own_paths(redeem.derivation):
+                raise DataError("Derivation path mismatch")
 
-        address = addresses.get_address(txi.script_type, self.coin, node, txi.multisig)
+            address = policy.address_wsh(redeem.derivation)
+        else:
+            if node is None:
+                node = self.keychain.derive(txi.address_n)
+            address = addresses.get_address(
+                txi.script_type, self.coin, node, txi.multisig
+            )
+
         return scripts.output_derive_script(address, self.coin)
 
     def output_derive_script(self, txo: TxOutput) -> AnyBytes:
@@ -976,6 +993,15 @@ class Bitcoin:
             txo.address = addresses.get_address(
                 input_script_type, self.coin, node, txo.multisig
             )
+        elif utils.USE_MINISCRIPT and (redeem := txo.miniscript) is not None:
+            # Miniscript change output
+            assert not txo.address_n  # checked in _sanitize_tx_output
+            policy = self.registered_policies[redeem.policy_index]
+
+            for path in policy.own_paths(redeem.derivation):
+                self.keychain.verify_path(path)
+
+            txo.address = policy.address_wsh(redeem.derivation)
 
         assert txo.address is not None  # checked in _sanitize_tx_output
 

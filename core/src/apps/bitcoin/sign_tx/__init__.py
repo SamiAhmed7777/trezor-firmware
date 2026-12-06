@@ -46,8 +46,19 @@ async def sign_tx(
     if authorization:
         approver = approvers.CoinJoinApprover(msg, coin, authorization)
 
+    extra_args = ()
     if utils.BITCOIN_ONLY or coin.coin_name in BITCOIN_NAMES:
         signer_class: type[SignerClass] = bitcoin.Bitcoin
+        if utils.USE_MINISCRIPT:
+            from ...ward import WardApp, with_ward
+            from ..miniscript import load_policy
+
+            loader = with_ward(WardApp.BITCOIN)(load_policy)
+            registered_policies = []
+            for policy in msg.policies:
+                registered_policies.append(await loader(coin, policy))
+
+            extra_args = (registered_policies,)
     else:
         if coin.decred:
             from . import decred
@@ -67,7 +78,8 @@ async def sign_tx(
 
             signer_class = bitcoinlike.Bitcoinlike
 
-    signer = signer_class(msg, keychain, coin, approver)
+    signer = signer_class(msg, keychain, coin, approver, *extra_args)
+
     await signer.signer()
     show_continue_in_app(TR.send__transaction_signed)
     return signer.tx_req

@@ -1,6 +1,9 @@
 # flake8: noqa: F403,F405
 from common import *  # isort:skip
+from typing import TYPE_CHECKING
 
+from mock import MockAsync, patch
+from storage import cache
 from trezor.crypto import bip32
 from trezor.messages import (
     HDNodeType,
@@ -8,13 +11,19 @@ from trezor.messages import (
     MiniscriptKey,
     MiniscriptPolicy,
 )
-from trezor.wire import DataError
+from trezor.wire import ActionCancelled, DataError
 
 from apps.bitcoin import miniscript
-from apps.bitcoin.keychain import _get_coin_by_name
+from apps.bitcoin.keychain import SLIP44_BITCOIN, SLIP44_TESTNET, _get_coin_by_name
+from apps.common import paths, safety_checks
 from apps.common.coininfo import CoinInfo
-from apps.common.keychain import get_keychain
+from apps.common.keychain import ForbiddenKeyPath, get_keychain
 from apps.common.paths import AlwaysMatchingSchema
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from apps.common.paths import Bip32Path
 
 
 def _to_protobuf(node: bip32.HDNode) -> HDNodeType:
@@ -90,22 +99,44 @@ vectors = [
 # fmt: on
 
 
+def _bip48_mainnet_liana(idx: int) -> Bip32Path:
+    return [H_(48), H_(SLIP44_BITCOIN), H_(idx), H_(2)]
+
+
+def _bip48_testnet_liana(idx: int) -> Bip32Path:
+    return [H_(48), H_(SLIP44_TESTNET), H_(idx), H_(2)]
+
+
+def _bip84_mainnet(idx: int) -> Bip32Path:
+    return [H_(84), H_(SLIP44_BITCOIN), H_(idx)]
+
+
 @unittest.skipUnless(utils.USE_MINISCRIPT, "miniscript")
 class TestMiniscript(TestCaseWithSeed):
     def setUp(self):
+        from apps.bitcoin.keychain import _get_keychain_for_coin
+
+        cache.clear_all()
         self.coin = _get_coin_by_name("Bitcoin")
-        self.keychain = await_result(
+
+        self.keychain = await_result(_get_keychain_for_coin(self.coin))
+
+    def derive_keys(
+        self,
+        count: int,
+        *,
+        path_func: Callable[[int], Bip32Path] = _bip48_mainnet_liana,
+    ) -> list[MiniscriptKey]:
+        xpub_keychain = await_result(
             get_keychain(self.coin.curve_name, [AlwaysMatchingSchema])
         )
-
-    def derive_keys(self, count: int) -> list[MiniscriptKey]:
         keys = []
         for idx in range(count):
-            path = [H_(48), H_(0), H_(idx), H_(2)]
+            path = path_func(idx)
             key = MiniscriptKey(
-                node=_to_protobuf(self.keychain.derive(path)),
+                node=_to_protobuf(xpub_keychain.derive(path)),
                 derivation_path=path,
-                root_fingerprint=self.keychain.root_fingerprint(),
+                root_fingerprint=xpub_keychain.root_fingerprint(),
             )
             keys.append(key)
 
@@ -119,14 +150,16 @@ class TestMiniscript(TestCaseWithSeed):
         name: str = "name",
         coin: CoinInfo | None = None,
     ) -> miniscript.RegisteredPolicy:
-        """Emulate registration process."""
+        """Emulate registration process (without storage)."""
 
         if isinstance(keys, int):
             keys = self.derive_keys(keys)
         policy = MiniscriptPolicy(descriptor=descriptor, keys=keys, own_index=own_index)
         if coin is None:
             coin = self.coin
-        info = miniscript.validate_policy(self.keychain, coin, policy, name)
+        info = await_result(
+            miniscript.validate_policy(self.keychain, coin, policy, name)
+        )
         return miniscript.RegisteredPolicy(policy, info, coin)
 
     def test_valid(self):
@@ -207,7 +240,7 @@ class TestMiniscript(TestCaseWithSeed):
 
         with self.assertRaises(DataError) as exc:
             keys = self.derive_keys(1)
-            keys[0].derivation_path[-1] ^= 1
+            keys[0].derivation_path[2] ^= 1  # use wrong BIP-48 account
             self.register("wsh(pk(@0/<0;1>/*))", keys=keys)
         self.assertEqual(exc.value.message, "Own key derivation mismatch")
 
@@ -226,6 +259,56 @@ class TestMiniscript(TestCaseWithSeed):
         with self.assertRaises(DataError) as exc:
             self.register("wsh(pk(@0/<0;1>/*))#", 1)
         self.assertEqual(exc.value.message, "Descriptor checksum not allowed")
+
+    def test_invalid_paths(self):
+        keys = self.derive_keys(1, path_func=_bip48_testnet_liana)
+
+        self.assertTrue(safety_checks.is_strict())
+        with self.assertRaises(ForbiddenKeyPath):
+            # wrong coin type is rejected (self.keychain is mainnet)
+            self.register("wsh(pk(@0/<0;1>/*))", keys=keys)
+
+        # warning with disabled safety checks
+        with patch(safety_checks, "is_strict", lambda: False):
+            # cancel on unknown path warning
+            mock_show = MockAsync(raises=ActionCancelled)
+            with patch(paths, "show_path_warning", mock_show):
+                with self.assertRaises(ActionCancelled):
+                    self.register("wsh(pk(@0/<0;1>/*))", keys=keys)
+
+            # approve unknown path
+            mock_show = MockAsync(return_value=None)
+            with patch(paths, "show_path_warning", mock_show):
+                self.register("wsh(pk(@0/<0;1>/*))", keys=keys)
+
+    def test_singlesig_paths(self):
+        keys = self.derive_keys(1, path_func=_bip84_mainnet)
+
+        # warn on unknown path (same coin, BIP-84 instead of BIP-48)
+        self.assertTrue(safety_checks.is_strict())
+
+        # cancel on unknown path warning
+        mock_show = MockAsync(raises=ActionCancelled)
+        with patch(paths, "show_path_warning", mock_show):
+            with self.assertRaises(ActionCancelled):
+                self.register("wsh(pk(@0/<0;1>/*))", keys=keys)
+
+        # approve unknown path
+        mock_show = MockAsync(return_value=None)
+        with patch(paths, "show_path_warning", mock_show):
+            self.register("wsh(pk(@0/<0;1>/*))", keys=keys)
+
+        # same with disabled safety checks
+        with patch(safety_checks, "is_strict", lambda: False):
+            # cancel on unknown path warning
+            mock_show = MockAsync(raises=ActionCancelled)
+            with patch(paths, "show_path_warning", mock_show):
+                with self.assertRaises(ActionCancelled):
+                    self.register("wsh(pk(@0/<0;1>/*))", keys=keys)
+            # approve unknown path
+            mock_show = MockAsync(return_value=None)
+            with patch(paths, "show_path_warning", mock_show):
+                self.register("wsh(pk(@0/<0;1>/*))", keys=keys)
 
 
 if __name__ == "__main__":
