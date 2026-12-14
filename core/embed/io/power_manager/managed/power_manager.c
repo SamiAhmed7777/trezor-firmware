@@ -164,6 +164,10 @@ pm_status_t pm_init(bool inherit_state) {
     drv->state = PM_STATE_HIBERNATE;
   }
 
+  // An inherited state is entered without a transition, so apply its
+  // backlight limit here, before the display driver is initialized.
+  pm_apply_backlight_limit(drv);
+
   // Enable charging by default to max current
   drv->charging_enabled = true;
 

@@ -282,13 +282,29 @@ static void pm_enter_shutting_down(pm_driver_t* drv) {
 }
 
 static void pm_enter_power_save(pm_driver_t* drv) {
-  // Limit backlight
-  backlight_set_max_level(130);
+  pm_apply_backlight_limit(drv);
 }
 
-static void pm_enter_active(pm_driver_t* drv) {
-  // Set unlimited backlight
-  backlight_set_max_level(255);
+static void pm_enter_active(pm_driver_t* drv) { pm_apply_backlight_limit(drv); }
+
+// Applies the backlight limit of the current state.
+//
+// The backlight driver keeps the limit across its re-initialization and
+// accepts it before it is initialized, so applying it on a state entry and
+// once in pm_init() (for a state inherited without a transition) is enough.
+void pm_apply_backlight_limit(pm_driver_t* drv) {
+  switch (drv->state) {
+    case PM_STATE_ACTIVE:
+      backlight_set_max_level(PM_BACKLIGHT_MAX_LEVEL_ACTIVE);
+      break;
+    case PM_STATE_POWER_SAVE:
+    case PM_STATE_SHUTTING_DOWN:
+      backlight_set_max_level(PM_BACKLIGHT_MAX_LEVEL_POWER_SAVE);
+      break;
+    default:
+      // Keep the limit of the previous state
+      break;
+  }
 }
 
 static void pm_exit_shutting_down(pm_driver_t* drv) {
